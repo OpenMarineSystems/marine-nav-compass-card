@@ -280,10 +280,12 @@ class MarineNavCompassCard extends HTMLElement {
 
     this.updateInterval = Number(this.config.update_interval_ms ?? 1000);
 
+    // A bare number (e.g. 320, or "320" typed into the visual editor) means pixels.
+    const size = this.config.size;
     const svgWidth =
-      typeof this.config.size === "number"
-        ? `${this.config.size}px`
-        : this.config.size || "100%";
+      typeof size === "number" || /^\d+(\.\d+)?$/.test(String(size ?? "").trim())
+        ? `${Number(size)}px`
+        : size || "100%";
 
     this.innerHTML = `
       <ha-card>
@@ -622,178 +624,283 @@ class MarineNavCompassCard extends HTMLElement {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Visual editor
+// ---------------------------------------------------------------------------
+
+const MNCC_DATA_BOXES = [
+  { key: "top", title: "Top box", icon: "mdi:arrow-up-bold-box-outline" },
+  { key: "left_top", title: "Left upper box", icon: "mdi:arrow-left-bold-box-outline" },
+  { key: "left_bottom", title: "Left lower box", icon: "mdi:arrow-left-bold-box-outline" },
+  { key: "right_top", title: "Right upper box", icon: "mdi:arrow-right-bold-box-outline" },
+  { key: "right_bottom", title: "Right lower box", icon: "mdi:arrow-right-bold-box-outline" },
+  { key: "bottom", title: "Bottom box", icon: "mdi:arrow-down-bold-box-outline" },
+];
+
+const MNCC_FIELD_LABELS = {
+  heading_entity: "Heading",
+  true_angle_entity: "True wind angle",
+  apparent_angle_entity: "Apparent wind angle",
+  waypoint_bearing_entity: "Bearing to waypoint",
+  current_direction_entity: "Current set (direction)",
+  current_speed_entity: "Current drift (speed)",
+  current_speed_decimals: "Drift decimal places",
+  size: "Size",
+  update_interval_ms: "Update interval",
+};
+
+const MNCC_FIELD_HELPERS = {
+  heading_entity: "Vessel heading in degrees (true or magnetic). Rotates the compass bezel.",
+  true_angle_entity: "Degrees relative to the bow. Drives the T marker.",
+  apparent_angle_entity: "Degrees relative to the bow. Drives the A marker.",
+  waypoint_bearing_entity: "Degrees. Shows the yellow waypoint diamond while a value is available.",
+  current_direction_entity: "Direction the current is flowing towards, in degrees.",
+  current_speed_entity: "Knots. The tide arrow hides when drift is below 0.05 kn.",
+  bottom_entity: "The bottom box is only shown while this entity has a value.",
+  size: "Card width as CSS, e.g. 100% or 320px. A plain number is treated as pixels.",
+  update_interval_ms: "Minimum time between redraws. Raise it to save CPU on slow displays.",
+};
+
+const MNCC_DECIMALS_SELECTOR = { number: { min: 0, max: 4, step: 1, mode: "box" } };
+
+// Make sure HA's <ha-form> is loaded. It is lazy-loaded by the frontend, so a
+// custom editor can be created before any built-in editor has pulled it in.
+const mnccEnsureHaForm = async () => {
+  if (customElements.get("ha-form")) return;
+  try {
+    if (!customElements.get("hui-button-card") && window.loadCardHelpers) {
+      const helpers = await window.loadCardHelpers();
+      await helpers.createCardElement({ type: "button" });
+    }
+    await customElements.get("hui-button-card")?.getConfigElement?.();
+  } catch (_err) {
+    // Nothing else to try: the form upgrades as soon as HA defines ha-form.
+  }
+};
+
+const mnccIsEmpty = (value) => value === undefined || value === null || value === "";
+
 class MarineNavCompassCardEditor extends HTMLElement {
   constructor() {
     super();
-    this._config = {};
+    this._config = null;
     this._hass = null;
+    this._form = null;
+    this._shown = {};
+    this._schema = null;
+    this._schemaKey = "";
   }
 
   setConfig(config) {
-    this._config = {
-      ...MarineNavCompassCard.getStubConfig(),
-      ...config,
-    };
-    this.render();
+    this._config = { ...config };
+    this._update();
   }
 
   set hass(hass) {
     this._hass = hass;
-    this.render();
+    // HA sets hass on every state change, which for NMEA data is several times
+    // a second. Only pass it on: rebuilding the form here closes open pickers.
+    if (this._form) {
+      this._form.hass = hass;
+    } else {
+      this._update();
+    }
   }
 
-  get schema() {
-    return [
+  _update() {
+    if (!this._config) return;
+
+    if (!this._form) {
+      this._createForm();
+    }
+
+    this._shown = this._displayValues();
+    this._form.schema = this._buildSchema(this._shown);
+    this._form.data = this._formData(this._shown);
+    if (this._hass) {
+      this._form.hass = this._hass;
+    }
+  }
+
+  _createForm() {
+    const root = this.shadowRoot || this.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      ha-form {
+        display: block;
+      }
+    `;
+
+    this._form = document.createElement("ha-form");
+    this._form.computeLabel = (schema) => this._computeLabel(schema);
+    this._form.computeHelper = (schema) => MNCC_FIELD_HELPERS[schema.name];
+    this._form.addEventListener("value-changed", (ev) => this._valueChanged(ev));
+
+    root.append(style, this._form);
+    mnccEnsureHaForm();
+  }
+
+  // What the card will actually use: the card fills missing keys from
+  // getStubConfig(), so the editor shows the same values.
+  _displayValues() {
+    const shown = {
+      ...MarineNavCompassCard.getStubConfig(),
+      ...this._config,
+    };
+
+    for (const key of Object.keys(shown)) {
+      // "none" renders as a whole number, same as 0 decimal places.
+      if (key.endsWith("_decimals") && shown[key] === "none") {
+        shown[key] = 0;
+      }
+    }
+
+    if (typeof shown.size === "number") {
+      shown.size = String(shown.size);
+    }
+
+    return shown;
+  }
+
+  _boxTitle(box, shown) {
+    const label = shown[`${box.key}_label`];
+    return mnccIsEmpty(label) ? box.title : `${box.title} · ${label}`;
+  }
+
+  _buildSchema(shown) {
+    // Section titles include the box label, so only rebuild when one changes.
+    const schemaKey = MNCC_DATA_BOXES.map((box) => this._boxTitle(box, shown)).join("|");
+    if (this._schema && schemaKey === this._schemaKey) {
+      return this._schema;
+    }
+    this._schemaKey = schemaKey;
+
+    this._schema = [
       {
-        name: "main",
+        name: "compass",
         type: "expandable",
-        title: "Main navigation sensors",
+        title: "Compass",
+        icon: "mdi:compass-outline",
+        expanded: true,
         schema: [
           { name: "heading_entity", selector: { entity: {} } },
           { name: "true_angle_entity", selector: { entity: {} } },
           { name: "apparent_angle_entity", selector: { entity: {} } },
-          { name: "current_direction_entity", selector: { entity: {} } },
-          { name: "current_speed_entity", selector: { entity: {} } },
           { name: "waypoint_bearing_entity", selector: { entity: {} } },
         ],
       },
       {
-        name: "top_box",
+        name: "current",
         type: "expandable",
-        title: "Top box",
+        title: "Tide / current",
+        icon: "mdi:waves-arrow-right",
         schema: [
-          { name: "top_label", selector: { text: {} } },
-          { name: "top_entity", selector: { entity: {} } },
-          { name: "top_decimals", selector: { text: {} } },
+          { name: "current_direction_entity", selector: { entity: {} } },
+          { name: "current_speed_entity", selector: { entity: {} } },
+          { name: "current_speed_decimals", selector: MNCC_DECIMALS_SELECTOR },
         ],
       },
-      {
-        name: "left_boxes",
+      ...MNCC_DATA_BOXES.map((box) => ({
+        name: box.key,
         type: "expandable",
-        title: "Left boxes",
+        title: this._boxTitle(box, shown),
+        icon: box.icon,
         schema: [
-          { name: "left_top_label", selector: { text: {} } },
-          { name: "left_top_entity", selector: { entity: {} } },
-          { name: "left_top_decimals", selector: { number: { min: 0, max: 3, mode: "box" } } },
-          { name: "left_bottom_label", selector: { text: {} } },
-          { name: "left_bottom_entity", selector: { entity: {} } },
-          { name: "left_bottom_decimals", selector: { number: { min: 0, max: 3, mode: "box" } } },
+          { name: `${box.key}_entity`, selector: { entity: {} } },
+          {
+            name: "",
+            type: "grid",
+            schema: [
+              { name: `${box.key}_label`, selector: { text: {} } },
+              { name: `${box.key}_decimals`, selector: MNCC_DECIMALS_SELECTOR },
+            ],
+          },
         ],
-      },
+      })),
       {
-        name: "right_boxes",
+        name: "display",
         type: "expandable",
-        title: "Right boxes",
+        title: "Display",
+        icon: "mdi:tune-variant",
         schema: [
-          { name: "right_top_label", selector: { text: {} } },
-          { name: "right_top_entity", selector: { entity: {} } },
-          { name: "right_top_decimals", selector: { number: { min: 0, max: 3, mode: "box" } } },
-          { name: "right_bottom_label", selector: { text: {} } },
-          { name: "right_bottom_entity", selector: { entity: {} } },
-          { name: "right_bottom_decimals", selector: { number: { min: 0, max: 3, mode: "box" } } },
-        ],
-      },
-      {
-        name: "bottom_box",
-        type: "expandable",
-        title: "Bottom box and size",
-        schema: [
-          { name: "bottom_label", selector: { text: {} } },
-          { name: "bottom_entity", selector: { entity: {} } },
-          { name: "bottom_decimals", selector: { number: { min: 0, max: 3, mode: "box" } } },
-          { name: "current_speed_decimals", selector: { number: { min: 0, max: 3, mode: "box" } } },
           { name: "size", selector: { text: {} } },
-          { name: "update_interval_ms", selector: { number: { min: 250, max: 5000, mode: "box" } } },
+          {
+            name: "update_interval_ms",
+            selector: {
+              number: { min: 0, max: 10000, step: 1, mode: "box", unit_of_measurement: "ms" },
+            },
+          },
         ],
       },
     ];
+
+    return this._schema;
   }
 
-  get data() {
-    return {
-      main: {
-        heading_entity: this._config.heading_entity,
-        true_angle_entity: this._config.true_angle_entity,
-        apparent_angle_entity: this._config.apparent_angle_entity,
-        current_direction_entity: this._config.current_direction_entity,
-        current_speed_entity: this._config.current_speed_entity,
-        waypoint_bearing_entity: this._config.waypoint_bearing_entity,
-      },
-      top_box: {
-        top_label: this._config.top_label,
-        top_entity: this._config.top_entity,
-        top_decimals: this._config.top_decimals,
-      },
-      left_boxes: {
-        left_top_label: this._config.left_top_label,
-        left_top_entity: this._config.left_top_entity,
-        left_top_decimals: this._config.left_top_decimals,
-        left_bottom_label: this._config.left_bottom_label,
-        left_bottom_entity: this._config.left_bottom_entity,
-        left_bottom_decimals: this._config.left_bottom_decimals,
-      },
-      right_boxes: {
-        right_top_label: this._config.right_top_label,
-        right_top_entity: this._config.right_top_entity,
-        right_top_decimals: this._config.right_top_decimals,
-        right_bottom_label: this._config.right_bottom_label,
-        right_bottom_entity: this._config.right_bottom_entity,
-        right_bottom_decimals: this._config.right_bottom_decimals,
-      },
-      bottom_box: {
-        bottom_label: this._config.bottom_label,
-        bottom_entity: this._config.bottom_entity,
-        bottom_decimals: this._config.bottom_decimals,
-        current_speed_decimals: this._config.current_speed_decimals,
-        size: this._config.size,
-        update_interval_ms: this._config.update_interval_ms,
-      },
-    };
+  _fieldNames(schema) {
+    return schema.flatMap((item) => (item.schema ? this._fieldNames(item.schema) : [item.name]));
   }
 
-  flattenData(data) {
-    return {
-      ...data.main,
-      ...data.top_box,
-      ...data.left_boxes,
-      ...data.right_boxes,
-      ...data.bottom_box,
-    };
+  // ha-form stores each expandable section under its name; the card config is
+  // flat. (The expandable "flatten" option would avoid this, but needs HA 2024.8+.)
+  _formData(shown) {
+    const data = {};
+    for (const section of this._schema) {
+      data[section.name] = {};
+      for (const name of this._fieldNames(section.schema)) {
+        data[section.name][name] = shown[name];
+      }
+    }
+    return data;
   }
 
-  render() {
-    if (!this._hass) return;
+  _computeLabel(schema) {
+    if (MNCC_FIELD_LABELS[schema.name]) return MNCC_FIELD_LABELS[schema.name];
+    if (schema.name.endsWith("_entity")) return "Entity";
+    if (schema.name.endsWith("_label")) return "Label";
+    if (schema.name.endsWith("_decimals")) return "Decimal places";
+    return schema.name.replaceAll("_", " ");
+  }
 
-    this.innerHTML = `
-      <style>
-        ha-form {
-          display: block;
-        }
-      </style>
-      <ha-form></ha-form>
-    `;
+  _valueChanged(ev) {
+    ev.stopPropagation();
+    if (!this._config) return;
 
-    const form = this.querySelector("ha-form");
-    form.hass = this._hass;
-    form.schema = this.schema;
-    form.data = this.data;
-    form.computeLabel = (schema) => schema.label || schema.name.replaceAll("_", " ");
+    const values = Object.assign({}, ...Object.values(ev.detail.value || {}));
+    const config = { ...this._config };
+    let changed = false;
 
-    form.addEventListener("value-changed", (ev) => {
-      const flattened = this.flattenData(ev.detail.value);
-      this._config = {
-        ...this._config,
-        ...flattened,
-      };
+    // Write only what the user changed, so a hand-written YAML config is not
+    // filled up with every default.
+    for (const [key, value] of Object.entries(values)) {
+      const previous = this._shown[key];
+      if (value === previous || (mnccIsEmpty(value) && mnccIsEmpty(previous))) continue;
+      changed = true;
 
-      this.dispatchEvent(
-        new CustomEvent("config-changed", {
-          detail: { config: this._config },
-          bubbles: true,
-          composed: true,
-        })
-      );
-    });
+      if (!mnccIsEmpty(value)) {
+        config[key] = value;
+      } else if (key.endsWith("_entity") || key.endsWith("_label")) {
+        // Keep an explicit empty value: removing the key would bring the
+        // card's default entity or label back.
+        config[key] = "";
+      } else {
+        delete config[key];
+      }
+    }
+
+    if (!changed) return;
+
+    this._config = config;
+    this._update();
+
+    this.dispatchEvent(
+      new CustomEvent("config-changed", {
+        detail: { config },
+        bubbles: true,
+        composed: true,
+      })
+    );
   }
 }
 
@@ -803,6 +910,19 @@ if (!customElements.get("marine-nav-compass-card")) {
 
 if (!customElements.get("marine-nav-compass-card-editor")) {
   customElements.define("marine-nav-compass-card-editor", MarineNavCompassCardEditor);
+}
+
+// List the card in the dashboard "Add card" picker.
+window.customCards = window.customCards || [];
+if (!window.customCards.some((card) => card.type === "marine-nav-compass-card")) {
+  window.customCards.push({
+    type: "marine-nav-compass-card",
+    name: "Marine Nav Compass Card",
+    description:
+      "Rotating heading compass with wind, tide and waypoint markers and six configurable data boxes.",
+    preview: true,
+    documentationURL: "https://github.com/OpenMarineSystems/marine-nav-compass-card",
+  });
 }
 
 console.info(

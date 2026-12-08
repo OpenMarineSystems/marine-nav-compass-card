@@ -42,6 +42,20 @@ Category:
 
 ---
 
+## Visual Editor
+
+The card can be set up from the dashboard without writing YAML:
+
+Edit dashboard → Add card → search for `Marine Nav Compass Card`
+
+Settings are grouped into Compass, Tide / current, the six data boxes, and Display.
+
+* Options you have not set use the card's defaults, and the editor shows those defaults.
+* The editor saves only the options you change, so hand-written YAML stays short.
+* Clearing an entity hides that marker or value. It is saved as `""` so the default entity does not come back.
+
+---
+
 ## Basic Lovelace Example
 
 ```yaml id="y1f3ps"
